@@ -438,6 +438,8 @@ ss -tin | grep -o "bbr\|cubic" | sort | uniq -c
 
 ## WireGuard 隧道配置
 
+> 📌 本节讲的是 VPS 之间的隧道。要在家里的 OpenWrt 网关上搭 WireGuard 服务端，供自己的设备回家、或给朋友开只能上网的账号，见 [OpenWrt 网关 WireGuard 教程](docs/openwrt-wireguard.md)。
+
 `config/wireguard-tunnel-setup.sh` 用于把代理节点的出站流量再经 WireGuard 转发一跳（多跳代理），支持 IPv4/IPv6 双栈。
 
 核心机制是 **fwmark + 策略路由**：shadowsocks 给出站流量打 fwmark，客户端把带该 fwmark 的包导进隧道，其余流量照常走本地出口。
