@@ -9,6 +9,7 @@ set -e
 WG_INTERFACE="wg0"
 WG_PORT="51820"
 WG_DIR="/etc/wireguard"
+SYSCTL_FILE="/etc/sysctl.d/99-wireguard-forward.conf"
 KEEPALIVE="25"
 ENABLE_IPV6="auto"
 
@@ -672,21 +673,30 @@ EOF
     log_info "配置文件已生成:  $config_file"
 }
 
+# ==================== 持久化 sysctl ====================
+# 写到 /etc/sysctl.d/ 而不是 /etc/sysctl.conf: systemd-sysctl 开机只读 sysctl.d，
+# 旧发行版靠 99-sysctl.conf 软链才会带上 /etc/sysctl.conf。Ubuntu 26.04 已没有
+# 这个软链，写进 /etc/sysctl.conf 的转发设置重启后会静默丢失，出口随之中断。
+# 逐行追加而不是整体覆盖: 同机另一个接口可能已经写入了 IPv6 转发。
+persist_sysctl() {
+    local setting="$1=$2"
+
+    sysctl -w "$setting" >/dev/null
+    mkdir -p "$(dirname "$SYSCTL_FILE")"
+    if ! grep -qxF "$setting" "$SYSCTL_FILE" 2>/dev/null; then
+        echo "$setting" >> "$SYSCTL_FILE"
+    fi
+}
+
 # ==================== 系统配置 ====================
 configure_system() {
     log_step "配置系统参数..."
 
-    sysctl -w net.ipv4.ip_forward=1 >/dev/null
-    if !  grep -q "^net.ipv4.ip_forward=1" /etc/sysctl.conf 2>/dev/null; then
-        echo "net.ipv4.ip_forward=1" >> /etc/sysctl.conf
-    fi
+    persist_sysctl net.ipv4.ip_forward 1
     log_info "IPv4 转发已启用"
 
     if [[ "$HAS_IPV6" == "true" ]]; then
-        sysctl -w net.ipv6.conf.all.forwarding=1 >/dev/null
-        if ! grep -q "^net.ipv6.conf.all.forwarding=1" /etc/sysctl.conf 2>/dev/null; then
-            echo "net.ipv6.conf.all.forwarding=1" >> /etc/sysctl.conf
-        fi
+        persist_sysctl net.ipv6.conf.all.forwarding 1
         log_info "IPv6 转发已启用"
     fi
 
@@ -766,6 +776,16 @@ EOF
     log_info "已写入 ${dropin} 并重启 networkd"
 }
 
+# ==================== 停止服务 ====================
+# 必须停 systemd unit，不能只跑 wg-quick down: wg-quick@ 是 RemainAfterExit 的
+# oneshot，绕过 systemd 拆掉接口后 unit 仍是 active (exited)，之后的
+# systemctl start 会变成空操作——不报错，但接口起不来。
+# 末尾的 wg-quick down 兜底处理不是由 systemd 拉起的接口。
+stop_wireguard() {
+    systemctl stop "wg-quick@${WG_INTERFACE}" 2>/dev/null || true
+    wg-quick down "${WG_INTERFACE}" 2>/dev/null || true
+}
+
 # ==================== 启动服务 ====================
 start_wireguard() {
     # client 缺对端公钥时不要启动: 策略路由会把 fwmark 流量指向一个没有 peer
@@ -777,8 +797,6 @@ start_wireguard() {
     fi
 
     log_step "启动 WireGuard 服务..."
-
-    wg-quick down "${WG_INTERFACE}" 2>/dev/null || true
 
     # 清理可能残留的路由规则
     if [[ "$ROLE" == "client" ]]; then
@@ -864,7 +882,7 @@ uninstall_wireguard() {
         [[ ! "$confirm" =~ ^[Yy]$ ]] && exit 0
     fi
 
-    wg-quick down "${WG_INTERFACE}" 2>/dev/null || true
+    stop_wireguard
     systemctl disable "wg-quick@${WG_INTERFACE}" 2>/dev/null || true
 
     # 从该接口自己的配置里解析 fwmark/table。曾经这里硬编码 255/100，卸载
@@ -1066,6 +1084,13 @@ main() {
 
     install_wireguard
     generate_keys
+
+    # 在覆盖配置之前停: PostDown 取自磁盘上的配置，先覆盖再停会按新配置清理，
+    # 旧 endpoint / fwmark 的策略规则就残留了。client 缺对端公钥时不会重新启动，
+    # 因此也不停，保持现网不变。
+    if [[ "$ROLE" != "client" ]] || [[ "$PEER_KEY_MISSING" != "true" ]]; then
+        stop_wireguard
+    fi
 
     if [[ "$ROLE" == "client" ]]; then
         generate_client_config
